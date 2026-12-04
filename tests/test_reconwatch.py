@@ -213,11 +213,16 @@ class EndToEndTests(unittest.TestCase):
             tool.write_text(FAKE_TOOL.replace("PYTHON", sys.executable, 1))
             tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
         self.out = root / "data"
+        # The tests bring their own ffuf wordlist: the system ones are not
+        # present everywhere (CI runners, non-Kali machines).
+        self.wordlist = root / "words.txt"
+        self.wordlist.write_text(".env\nadmin\n")
         for patcher in (
             # PATH holds only the fakes: a tool without a fake is reported as
             # missing instead of the real one sending traffic from a test run.
             mock.patch.dict(os.environ, {"PATH": str(self.bin)}),
             mock.patch.object(runner, "EXTRA_DIRS", []),
+            mock.patch.object(active, "DEFAULT_WORDLISTS", [str(self.wordlist)]),
             mock.patch.object(discovery, "fetch_crtsh", lambda d, timeout=60: {f"*.{d}", f"crt.{d}", "junk@mail"}),
             mock.patch.object(discovery, "_wildcard_ips", lambda d: {"10.9.9.9"}),
             mock.patch.object(discovery, "_resolve_with_socket", lambda names: {n: [] for n in names}),
