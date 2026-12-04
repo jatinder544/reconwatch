@@ -1,0 +1,479 @@
+"""Stages that look at the target's services: ports, web probing, technology
+fingerprinting, URL collection, content discovery and screenshots.
+
+waybackurls and gau are passive (they query archives, not the target); every
+other tool here sends traffic to the target and only ever receives hosts and
+URLs that passed the scope check.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+import time
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
+
+from . import runner
+from .context import Ctx, as_list, iter_lines, read_jsonl, write_lines
+
+WEB_PORTS = {81, 591, 3000, 4443, 5000, 7001, 8000, 8008, 8080, 8081, 8088, 8443, 8888, 9000, 9090, 9443}
+STATIC_EXT = ("png", "jpg", "jpeg", "gif", "svg", "ico", "css", "woff", "woff2", "ttf", "eot",
+              "otf", "mp4", "mp3", "webp", "avi", "mov")
+
+# ----------------------------------------------------------------- nmap ----
+
+def parse_nmap_xml(path: Path) -> dict[str, dict]:
+    """Open ports from nmap XML. Reads host by host, so a scan that was
+    interrupted (truncated XML) still gives the hosts finished before it."""
+    ports: dict[str, dict] = {}
+    if not path.exists():
+        return ports
+    try:
+        for _, el in ET.iterparse(path, events=("end",)):
+            if el.tag != "host":
+                continue
+            addr = next((a.get("addr") for a in el.findall("address")
+                         if a.get("addrtype") in ("ipv4", "ipv6")), None)
+            for p in el.findall("ports/port"):
+                state = p.find("state")
+                if addr is None or state is None or state.get("state") != "open":
+                    continue
+                svc = p.find("service")
+                get = (lambda k: svc.get(k, "")) if svc is not None else (lambda k: "")
+                ports[f"{addr}:{p.get('portid')}/{p.get('protocol')}"] = {
+                    "ip": addr, "port": int(p.get("portid")), "proto": p.get("protocol"),
+                    "service": get("name"), "product": get("product"),
+                    "version": get("version"), "tunnel": get("tunnel"),
+                }
+            el.clear()
+    except ET.ParseError:
+        pass
+    return ports
+
+
+def nmap_stage(ctx: Ctx) -> None:
+    binary = ctx.tool("nmap")
+    if not binary:
+        return
+    ips: dict[str, None] = {}
+    skipped_cdn = 0
+    for ip in ctx.ips:
+        ips.setdefault(ip)
+    for name, h in ctx.hosts.items():
+        if not ctx.probeable(name):
+            continue
+        if h["cdn"]:
+            skipped_cdn += 1      # scanning a CDN edge says nothing about the target
+            continue
+        for ip in h["ips"]:
+            ips.setdefault(ip)
+    # An excluded address is never scanned, even if an in-scope name points at it.
+    targets = [ip for ip in ips
+               if ipaddress.ip_address(ip).version == 4 and not ctx.scope.excludes.match(ip)]
+    over = max(0, len(targets) - ctx.opts.max_ips)
+    targets = targets[: ctx.opts.max_ips]
+    if not targets:
+        ctx.record("nmap", "skipped", "no IPv4 addresses to scan"
+                   + (f" ({skipped_cdn} hosts are behind a CDN)" if skipped_cdn else ""))
+        return
+    ips_file = write_lines(ctx.outdir / "nmap_targets.txt", targets)
+    out = ctx.outdir / "nmap.xml"
+    res = ctx.run([binary, "-Pn", "-sV", "--version-light", "--open", "-T4",
+                   "--top-ports", str(ctx.opts.top_ports), "--host-timeout", "15m",
+                   "-oX", str(out), "-iL", str(ips_file)], timeout=ctx.opts.nmap_timeout * 60)
+    ctx.ports = parse_nmap_xml(out)
+    ctx.db.upsert(ctx.run_id, "port", ctx.ports)
+    detail = f"{len(ctx.ports)} open ports on {len({p['ip'] for p in ctx.ports.values()})} of {len(targets)} IPs"
+    if skipped_cdn:
+        detail += f", {skipped_cdn} CDN-fronted hosts not scanned"
+    if over:
+        detail += f", {over} IPs over --max-ips not scanned"
+    ctx.record("nmap", res.status, detail, res.seconds)
+
+
+# ------------------------------------------------------- httprobe + httpx ----
+
+def probe_candidates(ctx: Ctx) -> list[str]:
+    """Hosts to probe on 80/443, plus host:port for other web-looking ports nmap found."""
+    out: dict[str, None] = {}
+    by_ip: dict[str, list[str]] = {}
+    for name, h in sorted(ctx.hosts.items()):
+        if ctx.probeable(name):
+            out.setdefault(name)
+            for ip in h["ips"]:
+                by_ip.setdefault(ip, []).append(name)
+    for ip in ctx.ips:
+        out.setdefault(ip)
+        by_ip.setdefault(ip, []).insert(0, ip)
+    for item in ctx.extra_probe:
+        out.setdefault(item)
+    for p in ctx.ports.values():
+        if p["proto"] != "tcp" or p["port"] in (80, 443):
+            continue
+        if "http" in p["service"] or p["tunnel"] == "ssl" or p["port"] in WEB_PORTS:
+            for name in by_ip.get(p["ip"], [])[:25]:     # many names can share one IP
+                host = f"[{name}]" if ":" in name else name
+                out.setdefault(f"{host}:{p['port']}")
+    return list(out)
+
+
+def parse_httpx(path: Path) -> list[dict]:
+    hosts: dict[str, dict] = {}
+    for rec in read_jsonl(path):
+        url = rec.get("url")
+        if not url or rec.get("failed"):
+            continue
+        final = rec.get("final_url") or ""
+        status = rec.get("status_code")
+        hosts[url] = {
+            "url": url,
+            "status": status if isinstance(status, int) else None,
+            "title": str(rec.get("title") or "").strip(),
+            "webserver": str(rec.get("webserver") or ""),
+            "tech": as_list(rec.get("tech")),
+            "ip": str(rec.get("host_ip") or next(iter(as_list(rec.get("a"))), "") or rec.get("host") or ""),
+            "cdn": str(rec.get("cdn_name") or ""),
+            "final_url": final if final != url else "",
+            "whatweb": [],
+        }
+    return sorted(hosts.values(), key=lambda h: h["url"])
+
+
+def probe_stage(ctx: Ctx) -> None:
+    candidates = probe_candidates(ctx)
+    if not candidates:
+        for name in ("httprobe", "httpx"):
+            if name in ctx.enabled:
+                ctx.record(name, "skipped", "nothing resolved to probe")
+        return
+    cand_file = write_lines(ctx.outdir / "probe_candidates.txt", candidates)
+    opts = ctx.opts
+
+    # httprobe: quick first pass that tells which scheme/port answers at all.
+    probed: list[str] = []
+    binary = ctx.tool("httprobe")
+    if binary:
+        out = ctx.outdir / "httprobe.txt"
+        res = ctx.run([binary, "-c", str(min(opts.threads, 50)), "-t", "8000"],
+                      stdin_file=cand_file, stdout_file=out, timeout=1800)
+        probed = sorted({u for u in iter_lines(out) if ctx.scope.allows(u)})
+        ctx.record("httprobe", res.status, f"{len(probed)} responding URLs from {len(candidates)} candidates",
+                   res.seconds)
+
+    # httpx: the detail (status, title, server, technologies) for what answered.
+    binary = ctx.tool("httpx")
+    if binary:
+        source = write_lines(ctx.outdir / "httpx_input.txt", probed) if probed else cand_file
+        out = ctx.outdir / "httpx.jsonl"
+        res = ctx.run([binary, "-l", str(source), "-json", "-o", str(out), "-silent",
+                       "-status-code", "-title", "-web-server", "-tech-detect", "-ip", "-cdn",
+                       "-follow-redirects", "-rate-limit", str(opts.rate_limit),
+                       "-threads", str(opts.threads), "-timeout", "10", "-retries", "1",
+                       *ctx.headers("-H")], timeout=3600)
+        # httpx follows redirects to show where a host leads, but only the
+        # in-scope URL it was asked about is kept; a redirect target is never scanned.
+        ctx.live = [h for h in parse_httpx(out) if ctx.scope.allows(h["url"])]
+        ctx.record("httpx", res.status, f"{len(ctx.live)} live web services", res.seconds)
+    elif probed:
+        ctx.live = [{"url": u, "status": None, "title": "", "webserver": "", "tech": [], "ip": "",
+                     "cdn": "", "final_url": "", "whatweb": []} for u in probed]
+    write_lines(ctx.outdir / "live_urls.txt", [h["url"] for h in ctx.live])
+    ctx.db.upsert(ctx.run_id, "http", {
+        h["url"]: {k: h[k] for k in ("status", "title", "webserver", "tech", "ip", "cdn", "final_url")}
+        for h in ctx.live}, track=("status", "title"))
+
+
+# -------------------------------------------------------------- whatweb ----
+
+WHATWEB_NOISE = {"Country", "IP", "Title", "RedirectLocation", "UncommonHeaders", "HTML5", "Script"}
+
+
+def parse_whatweb(path: Path) -> dict[str, list[str]]:
+    """whatweb --log-json: a JSON array, one object per request."""
+    if not path.exists():
+        return {}
+    text = path.read_text(errors="replace")
+    try:
+        records = json.loads(text)
+    except json.JSONDecodeError:      # interrupted run leaves the array open
+        records = []
+        for line in text.splitlines():
+            try:
+                records.append(json.loads(line.strip().rstrip(",")))
+            except json.JSONDecodeError:
+                continue
+    out: dict[str, list[str]] = {}
+    for rec in records:
+        if not isinstance(rec, dict) or not isinstance(rec.get("plugins"), dict):
+            continue
+        items = []
+        for name, info in rec["plugins"].items():
+            if name in WHATWEB_NOISE:
+                continue
+            detail = as_list(info.get("version")) or as_list(info.get("string")) if isinstance(info, dict) else []
+            items.append(f"{name}[{', '.join(detail)[:80]}]" if detail else name)
+        out.setdefault(str(rec.get("target", "")).rstrip("/"), sorted(items))
+    return out
+
+
+def whatweb_stage(ctx: Ctx) -> None:
+    if not ctx.live:
+        if "whatweb" in ctx.enabled:
+            ctx.record("whatweb", "skipped", "no live web services")
+        return
+    binary = ctx.tool("whatweb")
+    if not binary:
+        return
+    out = ctx.outdir / "whatweb.json"
+    res = ctx.run([binary, "-i", str(ctx.outdir / "live_urls.txt"), "-a", "1", "--no-errors",
+                   "--color=never", "--follow-redirect=same-site", "-t", "10",
+                   f"--log-json={out}", *ctx.headers("-H")], timeout=1800)
+    found = parse_whatweb(out)
+    hits = 0
+    for h in ctx.live:
+        h["whatweb"] = found.get(h["url"].rstrip("/"), [])
+        hits += bool(h["whatweb"])
+    ctx.db.upsert(ctx.run_id, "tech", {h["url"]: {"plugins": h["whatweb"]} for h in ctx.live if h["whatweb"]})
+    ctx.record("whatweb", res.status, f"fingerprinted {hits} of {len(ctx.live)} services", res.seconds)
+
+
+# ----------------------------------------- URLs: waybackurls, gau, katana ----
+
+# Parameter names worth testing by hand, grouped by the bug class they hint at.
+PARAM_TAGS = {
+    "idor": {"id", "uid", "user", "userid", "user_id", "account", "acct", "order_id", "orderid", "doc",
+             "invoice", "profile", "customer", "pid", "number", "no", "key", "token"},
+    "sqli": {"id", "cat", "category", "search", "q", "query", "sort", "order", "item", "news", "article",
+             "pid", "report", "filter", "year", "month", "type", "keyword"},
+    "lfi": {"file", "filename", "path", "page", "document", "folder", "root", "include", "inc", "dir",
+            "download", "template", "view", "lang", "pg", "pdf", "load", "doc", "content", "layout"},
+    "redirect/ssrf": {"url", "uri", "redirect", "redirect_uri", "redirect_url", "next", "return", "returnurl",
+                      "return_url", "dest", "destination", "continue", "callback", "target", "goto", "link",
+                      "image_url", "feed", "host", "domain", "site", "proxy", "out", "window"},
+    "rce": {"cmd", "exec", "command", "execute", "ping", "code", "run", "process", "daemon"},
+}
+PATH_TAGS = [
+    ("sensitive-file", re.compile(r"(?:\.(?:sql|bak|old|zip|tar|gz|tgz|7z|rar|env|config|conf|ini|log|db|sqlite"
+                                  r"|pem|key|swp|ya?ml|inc)$|/\.git(?:/|$)|/\.svn(?:/|$)|/\.env|backup)", re.I)),
+    ("api", re.compile(r"/(?:api|graphql|swagger|openapi|api-docs|rest|v[0-9]+)(?:/|$|\.)", re.I)),
+    ("admin", re.compile(r"/(?:admin|administrator|dashboard|manage|manager|console|phpmyadmin|wp-admin|cpanel)"
+                         r"(?:/|$|\.)", re.I)),
+    ("auth", re.compile(r"(?:login|signin|signup|register|reset|forgot|oauth|sso|logout)", re.I)),
+    ("upload", re.compile(r"upload", re.I)),
+]
+
+
+def classify_url(url: str) -> tuple[str, list[str]] | None:
+    """Return (shape, tags) for a URL, or None for static files and junk.
+
+    The shape is the URL with parameter values removed, so `?id=1` and `?id=2`
+    count as one endpoint instead of flooding the results."""
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    path = parts.path or "/"
+    if path.rsplit(".", 1)[-1].lower() in STATIC_EXT:
+        return None
+    params = sorted({k.lower() for k, _ in parse_qsl(parts.query, keep_blank_values=True)})
+    shape = f"{parts.scheme}://{parts.netloc.lower()}{path}"
+    if params:
+        shape += "?" + "&".join(f"{p}=" for p in params)
+    tags = [tag for tag, names in PARAM_TAGS.items() if names.intersection(params)]
+    tags += [tag for tag, pattern in PATH_TAGS if pattern.search(path)]
+    return shape, tags
+
+
+def urls_stage(ctx: Ctx) -> None:
+    work = ctx.outdir / "urls"
+    work.mkdir(exist_ok=True)
+    opts = ctx.opts
+    sources: list[tuple[str, Path]] = []
+    passive = []
+    if ctx.domains:
+        domains_file = write_lines(work / "domains.txt", ctx.domains)
+        binary = ctx.tool("waybackurls")
+        if binary:
+            out = work / "waybackurls.txt"
+            passive.append(("waybackurls", out, [binary], dict(stdin_file=domains_file, stdout_file=out)))
+        binary = ctx.tool("gau")
+        if binary:
+            out = work / "gau.txt"
+            passive.append(("gau", out, [binary, "--subs", "--threads", "3", "--blacklist",
+                                         ",".join(STATIC_EXT), "--o", str(out)], dict(stdin_file=domains_file)))
+    else:
+        for name in ("waybackurls", "gau"):
+            if name in ctx.enabled:
+                ctx.record(name, "skipped", "no domain targets")
+    results = {}
+    if passive:
+        with ThreadPoolExecutor(max_workers=len(passive)) as pool:
+            futures = {name: pool.submit(ctx.run, cmd, timeout=opts.archive_timeout * 60, **kw)
+                       for name, _, cmd, kw in passive}
+            results = {name: f.result() for name, f in futures.items()}
+        sources += [(name, out) for name, out, _, _ in passive]
+
+    if ctx.live:
+        binary = ctx.tool("katana")
+        if binary:
+            out = work / "katana.txt"
+            # -fs fqdn keeps the crawler on the exact hosts it was given.
+            results["katana"] = ctx.run(
+                [binary, "-list", str(ctx.outdir / "live_urls.txt"), "-jc", "-d", str(opts.crawl_depth),
+                 "-fs", "fqdn", "-silent", "-o", str(out), "-rl", str(opts.rate_limit), "-c", "5",
+                 "-ct", "10m", "-ef", ",".join(STATIC_EXT), *ctx.headers("-H")], timeout=3600)
+            sources.append(("katana", out))
+    elif "katana" in ctx.enabled:
+        ctx.record("katana", "skipped", "no live web services")
+
+    all_urls: dict[str, None] = {}
+    for name, path in sources:
+        kept = 0
+        for url in iter_lines(path):
+            if not ctx.scope.allows(url):
+                continue
+            classified = classify_url(url)
+            if not classified:
+                continue
+            shape, tags = classified
+            kept += 1
+            all_urls.setdefault(url)
+            if tags:
+                entry = ctx.urls.setdefault(shape, {"example": url, "tags": tags, "sources": []})
+                if name not in entry["sources"]:
+                    entry["sources"].append(name)
+        res = results[name]
+        ctx.record(name, res.status, f"{kept} in-scope URLs", res.seconds)
+    ctx.url_total = len(all_urls)
+    write_lines(ctx.outdir / "urls_all.txt", all_urls)
+    ctx.db.upsert(ctx.run_id, "url", ctx.urls)
+
+
+# ----------------------------------------------------------------- ffuf ----
+
+DEFAULT_WORDLISTS = ["/usr/share/seclists/Discovery/Web-Content/common.txt",
+                     "/usr/share/wordlists/dirb/common.txt"]
+
+
+def ffuf_stage(ctx: Ctx) -> None:
+    if "ffuf" not in ctx.enabled:
+        ctx.record("ffuf", "skipped", "not enabled (use --profile full)")
+        return
+    if not ctx.live:
+        ctx.record("ffuf", "skipped", "no live web services")
+        return
+    binary = ctx.tool("ffuf")
+    if not binary:
+        return
+    opts = ctx.opts
+    wordlist = next((w for w in [opts.wordlist, *DEFAULT_WORDLISTS] if w and Path(w).is_file()), None)
+    if not wordlist:
+        ctx.record("ffuf", "skipped", "no wordlist found; pass --wordlist FILE")
+        return
+    # Fuzz the most promising hosts first; this stage is the noisiest one.
+    order = {200: 0, 403: 1, 401: 2}
+    hosts = sorted(ctx.live, key=lambda h: (order.get(h["status"], 3), h["url"]))[: opts.ffuf_hosts]
+    work = ctx.outdir / "ffuf"
+    work.mkdir(exist_ok=True)
+    t0 = time.monotonic()
+    statuses = set()
+    for i, h in enumerate(hosts):
+        if ctx.stopped:
+            break
+        out = work / f"{i:03d}.json"
+        res = ctx.run([binary, "-u", h["url"].rstrip("/") + "/FUZZ", "-w", wordlist, "-ac",
+                       "-rate", str(opts.rate_limit), "-t", "10", "-timeout", "10",
+                       "-maxtime", "600", "-noninteractive", "-s", "-of", "json", "-o", str(out),
+                       *ctx.headers("-H")], timeout=660)
+        statuses.add(res.status)
+        try:
+            results = json.loads(out.read_text(errors="replace")).get("results", [])
+        except (OSError, json.JSONDecodeError, AttributeError):
+            continue
+        for r in results[:200]:
+            if isinstance(r, dict) and r.get("url") and ctx.scope.allows(str(r["url"])):
+                ctx.paths[str(r["url"])] = {"status": r.get("status"), "length": r.get("length"),
+                                            "words": r.get("words")}
+    ctx.db.upsert(ctx.run_id, "path", ctx.paths, track=("status",))
+    ctx.record("ffuf", ", ".join(sorted(statuses)) or "skipped",
+               f"{len(ctx.paths)} paths on {len(hosts)} hosts ({Path(wordlist).name})", time.monotonic() - t0)
+
+
+# --------------------------------------------------------------- nuclei ----
+
+def parse_nuclei(path: Path) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for rec in read_jsonl(path):
+        info = rec.get("info") if isinstance(rec.get("info"), dict) else {}
+        template = str(rec.get("template-id") or rec.get("templateID") or "")
+        if not template:
+            continue
+        matched = str(rec.get("matched-at") or rec.get("matched") or rec.get("host") or "")
+        out.setdefault(f"{template} @ {matched}", {
+            "template": template, "name": str(info.get("name") or template),
+            "severity": str(info.get("severity") or "unknown").lower(), "matched_at": matched,
+            "description": str(info.get("description") or "").strip()[:500],
+            "tags": as_list(info.get("tags")), "extracted": as_list(rec.get("extracted-results"))[:5],
+        })
+    return out
+
+
+def nuclei_stage(ctx: Ctx) -> None:
+    if "nuclei" not in ctx.enabled:
+        ctx.record("nuclei", "skipped", "not enabled (use --profile full)")
+        return
+    if not ctx.live:
+        ctx.record("nuclei", "skipped", "no live web services")
+        return
+    binary = ctx.tool("nuclei")
+    if not binary:
+        return
+    opts = ctx.opts
+    out = ctx.outdir / "nuclei.jsonl"
+    cmd = [binary, "-l", str(ctx.outdir / "live_urls.txt"), "-jsonl", "-o", str(out), "-silent",
+           "-no-color", "-no-interactsh", "-disable-update-check", "-omit-raw", "-omit-template",
+           "-severity", opts.nuclei_severity, "-exclude-tags", "dos,intrusive,fuzz",
+           "-rate-limit", str(opts.rate_limit), *ctx.headers("-H")]
+    if opts.nuclei_templates:
+        cmd += ["-templates", opts.nuclei_templates]
+    res = ctx.run(cmd, timeout=opts.nuclei_timeout * 60)
+    # Templates can follow redirects; keep only matches on in-scope hosts.
+    ctx.findings = {k: f for k, f in parse_nuclei(out).items() if ctx.scope.allows(f["matched_at"])}
+    ctx.db.upsert(ctx.run_id, "finding", ctx.findings)
+    ctx.record("nuclei", res.status, f"{len(ctx.findings)} findings on {len(ctx.live)} services", res.seconds)
+
+
+# ------------------------------------------------------------- aquatone ----
+
+def aquatone_stage(ctx: Ctx) -> None:
+    if not ctx.live:
+        if "aquatone" in ctx.enabled:
+            ctx.record("aquatone", "skipped", "no live web services")
+        return
+    binary = ctx.tool("aquatone")
+    if not binary:
+        return
+    chrome = runner.find_chrome()
+    if not chrome:
+        ctx.record("aquatone", "missing", "needs Chromium: sudo apt install chromium")
+        return
+    work = ctx.outdir / "aquatone"
+    res = ctx.run([binary, "-out", str(work), "-chrome-path", chrome, "-threads", "2", "-silent"],
+                  stdin_file=ctx.outdir / "live_urls.txt", timeout=1800)
+    try:
+        pages = json.loads((work / "aquatone_session.json").read_text(errors="replace")).get("pages", {})
+    except (OSError, json.JSONDecodeError, AttributeError):
+        pages = {}
+    for page in pages.values() if isinstance(pages, dict) else []:
+        shot = str(page.get("screenshotPath") or "")
+        if page.get("hasScreenshot") and shot and ".." not in shot and (work / shot).is_file():
+            ctx.screenshots[str(page.get("url", "")).rstrip("/")] = f"aquatone/{shot}"
+    ctx.record("aquatone", res.status, f"{len(ctx.screenshots)} screenshots of {len(ctx.live)} services",
+               res.seconds)

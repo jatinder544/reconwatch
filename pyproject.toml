@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "reconwatch"
+version = "0.1.0"
+description = "Automated recon and attack-surface monitoring for bug bounty"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+reconwatch = "reconwatch.cli:main"
+
+[tool.setuptools]
+packages = ["reconwatch"]
+
+[tool.setuptools.package-data]
+reconwatch = ["resolvers.txt"]

@@ -1,0 +1,273 @@
+"""Command-line entry point: validates input and runs the stages in order."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import signal
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+from . import __version__, active, discovery, report, runner
+from .context import ALL_STAGES, EXTERNAL_TOOLS, PASSIVE, PROFILES, Ctx
+from .db import DB
+from .runner import say
+from .scope import Scope
+from .targets import load_targets
+
+HEADER_RE = re.compile(r"^[A-Za-z0-9-]+:\s?[^\r\n]*$")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="reconwatch",
+        description="Automated recon: give it domains and/or IP addresses, it enumerates subdomains, "
+                    "resolves them, scans ports, probes web services, collects URLs and reports what is "
+                    "new since the last run. Only use it on targets you are authorised to test.",
+        epilog="stages: " + ", ".join(ALL_STAGES))
+    p.add_argument("targets", nargs="*", metavar="TARGET", help="domain, IP address, CIDR or URL")
+    p.add_argument("-l", "--list", metavar="FILE", help="file with one target per line")
+    p.add_argument("-n", "--name", help="workspace name (default: the target, or the list file's name)")
+    p.add_argument("-o", "--output", default="data", metavar="DIR", help="base data directory (default: data)")
+    p.add_argument("-p", "--profile", choices=sorted(PROFILES), default="default",
+                   help="passive: no traffic to the target; default: + nmap, httprobe, httpx, whatweb, "
+                        "katana, aquatone; full: + dnsgen/massdns, ffuf and nuclei")
+    p.add_argument("--skip", default="", metavar="STAGES", help="comma-separated stages to leave out")
+    p.add_argument("--only", default="", metavar="STAGES", help="run only these stages (overrides the profile)")
+    p.add_argument("--scope", metavar="FILE", help="scope file; default is each domain with its subdomains and each IP")
+    p.add_argument("-x", "--exclude", action="append", default=[], metavar="PATTERN",
+                   help="out-of-scope host, *.wildcard or CIDR (repeatable)")
+    p.add_argument("-y", "--authorized", action="store_true",
+                   help="confirm you have permission to test the targets (skips the prompt)")
+    p.add_argument("-H", "--header", action="append", default=[], metavar="'Name: value'",
+                   help="header added to every web request, e.g. the one a bug bounty programme asks for")
+    p.add_argument("--rate-limit", type=int, default=50, metavar="N", help="requests per second (default: 50)")
+    p.add_argument("--threads", type=int, default=25, metavar="N", help="probe threads (default: 25)")
+    p.add_argument("--top-ports", type=int, default=1000, metavar="N", help="nmap: ports per IP (default: 1000)")
+    p.add_argument("--max-ips", type=int, default=50, metavar="N", help="nmap: most IPs to scan (default: 50)")
+    p.add_argument("--nmap-timeout", type=int, default=90, metavar="MIN", help="nmap: stop after MIN minutes")
+    p.add_argument("--amass-timeout", type=int, default=5, metavar="MIN", help="amass: minutes per domain (default: 5)")
+    p.add_argument("--archive-timeout", type=int, default=15, metavar="MIN",
+                   help="waybackurls/gau: stop after MIN minutes (default: 15)")
+    p.add_argument("--all-sources", action="store_true", help="subfinder: use all sources (slower)")
+    p.add_argument("--crawl-depth", type=int, default=2, metavar="N", help="katana: crawl depth (default: 2)")
+    p.add_argument("--permute-seeds", type=int, default=200, metavar="N", help="dnsgen: names to permute (default: 200)")
+    p.add_argument("--permute-max", type=int, default=200000, metavar="N",
+                   help="massdns: most permutations to resolve (default: 200000)")
+    p.add_argument("--resolvers", metavar="FILE",
+                   help="dnsx/massdns: file of DNS resolver IPs (default: the system resolver)")
+    p.add_argument("--wordlist", metavar="FILE", help="ffuf: wordlist (default: seclists/dirb common.txt)")
+    p.add_argument("--ffuf-hosts", type=int, default=10, metavar="N", help="ffuf: most hosts to fuzz (default: 10)")
+    p.add_argument("--nuclei-severity", default="low,medium,high,critical", metavar="LIST",
+                   help="nuclei: severities to run (default: low,medium,high,critical)")
+    p.add_argument("--nuclei-templates", metavar="PATH", help="nuclei: run only this template file or directory")
+    p.add_argument("--nuclei-timeout", type=int, default=60, metavar="MIN", help="nuclei: stop after MIN minutes")
+    p.add_argument("--webhook", default=os.environ.get("RECONWATCH_WEBHOOK", ""), metavar="URL",
+                   help="Discord/Slack webhook that receives what is new (or set RECONWATCH_WEBHOOK)")
+    p.add_argument("--doctor", action="store_true", help="show which tools are installed and exit")
+    p.add_argument("--version", action="version", version=f"reconwatch {__version__}")
+    return p
+
+
+def doctor() -> int:
+    missing = 0
+    for name in EXTERNAL_TOOLS:
+        path = runner.find_tool(name)
+        missing += not path
+        say(f"  {name:<12} {path or 'MISSING  ->  ' + runner.INSTALL_HINTS[name]}")
+    chrome = runner.find_chrome()
+    say(f"  {'chromium':<12} {chrome or 'MISSING  ->  sudo apt install chromium   (needed by aquatone)'}")
+    say(f"  {'crt.sh':<12} built in (no install needed)")
+    say(f"\n{missing} tool(s) missing. Missing tools are skipped during a run." if missing else "\nAll tools found.")
+    return 0
+
+
+def _stages(value: str, parser: argparse.ArgumentParser) -> set[str]:
+    names = {s.strip().lower() for s in value.split(",") if s.strip()}
+    bad = names - set(ALL_STAGES)
+    if bad:
+        parser.error(f"unknown stage(s): {', '.join(sorted(bad))}. Choose from: {', '.join(ALL_STAGES)}")
+    return names
+
+
+def _confirm(targets: list[str]) -> bool:
+    if not sys.stdin.isatty():
+        say("error: not running interactively; pass --authorized to confirm you have permission "
+            "to test these targets.")
+        return False
+    shown = ", ".join(targets[:5]) + (f" and {len(targets) - 5} more" if len(targets) > 5 else "")
+    say(f"\nThis will send traffic to: {shown}")
+    say("Only continue if you own the targets or they are in the published scope of a programme.")
+    try:
+        return input("Type 'yes' to confirm: ").strip().lower() == "yes"
+    except (EOFError, KeyboardInterrupt):
+        say()
+        return False
+
+
+def notify(webhook: str, text: str) -> str:
+    """Post the diff to a Discord (`content`) or Slack (`text`) webhook."""
+    body = json.dumps({"content": text[:1900], "text": text[:1900]}).encode()
+    req = urllib.request.Request(webhook, data=body, headers={"Content-Type": "application/json",
+                                                              "User-Agent": "reconwatch"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return f"sent (HTTP {resp.status})"
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return f"failed: {exc}"
+
+
+def _on_sigint(signum, frame):
+    if runner.STOP.is_set():
+        raise KeyboardInterrupt
+    runner.STOP.set()
+    say("\nCtrl-C: stopping the running tool and writing the report. Press again to quit immediately.")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.doctor:
+        return doctor()
+
+    # ---- validate input --------------------------------------------------
+    if not args.targets and not args.list:
+        parser.error("give at least one target or --list FILE")
+    if args.list and not Path(args.list).is_file():
+        parser.error(f"list file not found: {args.list}")
+    try:
+        targets = load_targets(args.targets, args.list)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if not targets:
+        parser.error("no targets found in the input")
+    for name in ("rate_limit", "threads", "top_ports", "max_ips", "amass_timeout", "crawl_depth", "ffuf_hosts"):
+        if getattr(args, name) < 1:
+            parser.error(f"--{name.replace('_', '-')} must be at least 1")
+    if args.resolvers and not Path(args.resolvers).is_file():
+        parser.error(f"resolvers file not found: {args.resolvers}")
+    severities = {s.strip().lower() for s in args.nuclei_severity.split(",") if s.strip()}
+    if not severities or severities - {"info", "low", "medium", "high", "critical", "unknown"}:
+        parser.error(f"invalid --nuclei-severity: {args.nuclei_severity}")
+    args.nuclei_severity = ",".join(sorted(severities))
+    for h in args.header:
+        if not HEADER_RE.match(h):
+            parser.error(f"invalid --header {h!r}; expected 'Name: value'")
+    if args.webhook and not args.webhook.lower().startswith("https://"):
+        parser.error("--webhook must be an https:// URL")
+
+    domains = list(dict.fromkeys(t.value for t in targets if t.kind == "domain"))
+    ips = list(dict.fromkeys(t.value for t in targets if t.kind == "ip"))
+    try:
+        scope = (Scope.from_file(args.scope, args.exclude) if args.scope
+                 else Scope.for_targets(targets, args.exclude))
+    except (OSError, ValueError) as exc:
+        parser.error(f"cannot load scope: {exc}")
+    out_of_scope = [t.value for t in targets if not scope.allows(t.value)]
+    if out_of_scope:
+        parser.error(f"target(s) outside the scope: {', '.join(out_of_scope[:5])}")
+
+    enabled = _stages(args.only, parser) or set(PROFILES[args.profile])
+    enabled -= _stages(args.skip, parser)
+    if not enabled:
+        parser.error("no stages left to run")
+
+    label = args.name or (Path(args.list).stem if args.list and not args.targets else targets[0].value)
+    label = re.sub(r"[^A-Za-z0-9._-]", "_", label)
+
+    say(f"reconwatch {__version__}")
+    if enabled - set(PASSIVE) and not args.authorized and not _confirm([t.value for t in targets]):
+        say("Aborted: authorisation not confirmed.")
+        return 1
+
+    # ---- workspace -------------------------------------------------------
+    started = datetime.now().astimezone()
+    t0 = time.monotonic()
+    workspace = Path(args.output) / label
+    outdir = workspace / "runs" / f"{started:%Y%m%d-%H%M%S}"
+    outdir.mkdir(parents=True, exist_ok=True)
+    db = DB(workspace / "recon.db")
+    run_id = db.start_run(started.isoformat(timespec="seconds"), [t.value for t in targets], args.profile)
+    bins = {name: runner.find_tool(name) for name in EXTERNAL_TOOLS}
+    ctx = Ctx(opts=args, domains=domains, ips=ips, scope=scope, outdir=outdir, db=db, run_id=run_id,
+              enabled=enabled, bins=bins,
+              extra_probe=[f"{t.value}:{t.port}" for t in targets if t.port])
+    ctx.log.write_text(f"reconwatch {__version__} started {started.isoformat(timespec='seconds')}\n")
+
+    say(f"targets : {len(domains)} domain(s), {len(ips)} IP(s)")
+    say(f"scope   : {scope.describe()[:300]}")
+    say(f"stages  : {', '.join(s for s in ALL_STAGES if s in enabled)}")
+    say(f"output  : {outdir}\n")
+
+    runner.STOP.clear()
+    previous = signal.signal(signal.SIGINT, _on_sigint)
+    try:
+        for title, stage in (
+            ("Ownership", discovery.whois_stage),
+            ("Subdomain enumeration", discovery.subdomain_stage),
+            ("Permutations", discovery.permute_stage),
+            ("DNS resolution", discovery.resolve_stage),
+            ("Port scan", active.nmap_stage),
+            ("Web probing", active.probe_stage),
+            ("Technology fingerprinting", active.whatweb_stage),
+            ("URL collection", active.urls_stage),
+            ("Content discovery", active.ffuf_stage),
+            ("Vulnerability checks", active.nuclei_stage),
+            ("Screenshots", active.aquatone_stage),
+        ):
+            say(f"== {title}")
+            stage(ctx)
+    except KeyboardInterrupt:
+        say("Stopped.")
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    interrupted = runner.STOP.is_set()
+
+    # ---- report ----------------------------------------------------------
+    say("== Report")
+    db.finish_run(run_id, datetime.now().astimezone().isoformat(timespec="seconds"))
+    summary = report.build_summary(ctx, {
+        "workspace": label, "run_id": run_id, "targets": [t.value for t in targets],
+        "scope": scope.describe(), "profile": args.profile if not args.only else "custom",
+        "started": started.isoformat(timespec="seconds"),
+        "duration_seconds": round(time.monotonic() - t0, 1), "interrupted": interrupted,
+    })
+    paths = report.write_reports(outdir, summary)
+    latest = workspace / "latest"
+    try:
+        if latest.is_symlink() or latest.exists():
+            latest.unlink()
+        latest.symlink_to(outdir.relative_to(workspace), target_is_directory=True)
+    except OSError:
+        pass
+
+    c, d = summary["counts"], summary["diff"]
+    say(f"\nDone in {summary['duration_seconds']}s" + (" (interrupted, partial results)" if interrupted else ""))
+    say(f"  subdomains : {c['subdomains']} ({c['resolved']} resolve)")
+    say(f"  open ports : {c['open_ports']}")
+    say(f"  live web   : {c['live']}")
+    say(f"  URLs       : {c['urls']} ({c['interesting_urls']} interesting endpoints)")
+    if "nuclei" in enabled:
+        say(f"  findings   : {c['findings']}")
+    if d["first_run"]:
+        say("  new        : first run, baseline saved")
+    else:
+        say(f"  new        : {d['total_new']} item(s) since the last run")
+        if d["total_new"]:
+            say("\n" + report.diff_text(summary))
+            if args.webhook:
+                say(f"  webhook    : {notify(args.webhook, report.diff_text(summary))}")
+    say(f"  report     : {paths['html']}")
+    say(f"               {paths['markdown']}")
+    db.close()
+
+    failed = [st["name"] for st in ctx.stage_log if st["status"].startswith("failed")]
+    if failed:
+        say(f"  warning    : {', '.join(failed)} did not finish cleanly; see {ctx.log}")
+    return 130 if interrupted else (1 if failed else 0)
